@@ -21,7 +21,17 @@ Developed and measured on a MacBook Pro 16" 2019 (i9-9880H, Radeon Pro 5500M 8 G
 
 - **Edit its parameters.**
   - Ollama: model, `OLLAMA_KEEP_ALIVE`, `OLLAMA_MAX_LOADED_MODELS`, `OLLAMA_CONTEXT_LENGTH`, `OLLAMA_NUM_PARALLEL`, `OLLAMA_FLASH_ATTENTION`, port, binary, models folder and extra variables.
-  - llama.cpp: model (any Ollama model from `~/.ollama` or any GGUF), API name (`-a`), device (`-dev`, from `--list-devices`), GPU layers, context, flash attention, port, binary, `VK_ICD_FILENAMES` and extra arguments.
+  - llama.cpp: model (any Ollama model from `~/.ollama`, any GGUF in `~/models`, or any other GGUF), API name (`-a`), device (`-dev`, from `--list-devices`), GPU layers, context, flash attention, port, binary, `VK_ICD_FILENAMES` and extra arguments.
+- **Model defaults for llama.cpp.** The app adds what a model family needs, unless your extra arguments already set it or the llama-server build doesn't know the flag. You can turn this off.
+  - Qwen3 / Qwen3.5 get `--reasoning off`. Otherwise they think before every answer: a short Hex request takes 15 s instead of under 1 s.
+  - GPT-OSS gets `--reasoning-effort low`.
+  - Mixture-of-experts models (GPT-OSS, `…-A3B`) get `--cpu-moe` on the GPU: the experts stay in RAM, which is as fast as splitting by layers with far less video memory.
+  - The window warns when flash attention or a quantized KV cache is set on Vulkan: through MoltenVK they only make it slower.
+- **Tested profiles** (llama.cpp Vulkan), from [issue #13](https://github.com/jirbis/mac-intel-local-ai/issues/13):
+  - **Daily: Qwen3.5-4B Q4_K_M.** 34 tok/s, about 3.9 GB of VRAM, Hex replies in under a second.
+  - **Large MoE on demand: GPT-OSS-20B MXFP4.** 11 tok/s, about 2.7 GB of VRAM; slow on long prompts.
+  - One click fills in the parameters when the GGUF file is in `~/models`.
+- **Thermal status.** When macOS throttles the CPU from heat (`pmset -g therm`), the window and the menu show it, and the speed test notes it.
 - **One server at a time.** Every option runs under one LaunchAgent, so switching stops the previous server and only one model sits in VRAM.
 - **Start at login** (optional), with a restart if the server crashes.
 - **Status.** The window shows what is loaded in memory and whether it is fully on the GPU (Ollama `/api/ps`), with an unload button. It also warns you when Ollama.app's own server is open as well.

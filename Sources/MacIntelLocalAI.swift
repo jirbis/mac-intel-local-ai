@@ -132,12 +132,53 @@ struct LlamaSettings: Codable, Equatable {
     var flashAttention = "off"
     var icd = moltenICD
     var extraArgs = ""
+    /// Add the model family's default arguments (see `modelDefaults`).
+    var useModelDefaults = true
+
+    var userArgs: [String] { extraArgs.split(separator: " ").map(String.init) }
+    var onGPU: Bool { device != "none" && allLayersOnGPU }
+    var defaults: ModelDefaults { modelDefaults(model: model, alias: alias, onGPU: onGPU) }
+
+    /// The model defaults that go on the command line: on, known to this
+    /// llama-server, and not already set by the user's extra arguments.
+    var appliedDefaults: [DefaultArg] {
+        guard useModelDefaults else { return [] }
+        let user = Set(userArgs)
+        return defaults.args.filter { d in
+            d.conflicts.allSatisfy { !user.contains($0) } && serverSupports(binary, d.flag)
+        }
+    }
 
     var arguments: [String] {
         [binary, "-m", model, "-dev", device, "-ngl", allLayersOnGPU ? "99" : "0",
          "-fa", flashAttention, "-c", "\(context)",
          "--host", "127.0.0.1", "--port", "\(port)", "-a", alias]
-            + extraArgs.split(separator: " ").map(String.init)
+            + appliedDefaults.flatMap(\.tokens) + userArgs
+    }
+
+    /// A reasoning model that will still think before every answer.
+    var thinksByDefault: Bool {
+        guard defaults.reasoning else { return false }
+        let user = userArgs
+        if let i = user.firstIndex(where: { $0 == "--reasoning" || $0 == "-rea" }), i + 1 < user.count {
+            return user[i + 1] != "off"
+        }
+        if user.contains("--reasoning-effort") { return false }
+        return !appliedDefaults.contains { $0.flag == "--reasoning" || $0.flag == "--reasoning-effort" }
+    }
+
+    /// Defaults this llama-server build doesn't know (an old build).
+    var unsupportedDefaults: [DefaultArg] {
+        guard useModelDefaults else { return [] }
+        return defaults.args.filter { !serverSupports(binary, $0.flag) }
+    }
+
+    /// Flash attention and a quantized KV cache don't run on the GPU through
+    /// MoltenVK (llama.cpp b12905): they only make it slower (issue #13, P3).
+    var slowAttentionOnVulkan: Bool {
+        guard device.hasPrefix("Vulkan") else { return false }
+        let kv: Set<String> = ["-ctk", "-ctv", "--cache-type-k", "--cache-type-v"]
+        return flashAttention == "on" || userArgs.contains { kv.contains($0) }
     }
 
     var environment: [String: String] { icd.isEmpty ? [:] : ["VK_ICD_FILENAMES": icd] }
@@ -165,8 +206,165 @@ struct LlamaSettings: Codable, Equatable {
             }
             i += 2
         }
+        // The plist carries the model defaults too; keep them out of the user's extra arguments.
+        for d in defaults.args {
+            let t = d.tokens
+            if let i = extra.indices.first(where: { Array(extra[$0...].prefix(t.count)) == t }) {
+                extra.removeSubrange(i..<(i + t.count))
+            }
+        }
         extraArgs = extra.joined(separator: " ")
         icd = environment["VK_ICD_FILENAMES"] ?? ""
+    }
+}
+
+extension LlamaSettings {
+    /// Missing keys (settings written by an older version) keep their defaults.
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        var d = LlamaSettings(binary: "")
+        d.binary = try c.decode(String.self, forKey: .binary)
+        d.model = try c.decodeIfPresent(String.self, forKey: .model) ?? d.model
+        d.device = try c.decodeIfPresent(String.self, forKey: .device) ?? d.device
+        d.allLayersOnGPU = try c.decodeIfPresent(Bool.self, forKey: .allLayersOnGPU) ?? d.allLayersOnGPU
+        d.context = try c.decodeIfPresent(Int.self, forKey: .context) ?? d.context
+        d.port = try c.decodeIfPresent(Int.self, forKey: .port) ?? d.port
+        d.alias = try c.decodeIfPresent(String.self, forKey: .alias) ?? d.alias
+        d.flashAttention = try c.decodeIfPresent(String.self, forKey: .flashAttention) ?? d.flashAttention
+        d.icd = try c.decodeIfPresent(String.self, forKey: .icd) ?? d.icd
+        d.extraArgs = try c.decodeIfPresent(String.self, forKey: .extraArgs) ?? d.extraArgs
+        d.useModelDefaults = try c.decodeIfPresent(Bool.self, forKey: .useModelDefaults) ?? d.useModelDefaults
+        self = d
+    }
+}
+
+// MARK: - Model defaults (issue #14)
+
+/// One llama-server option a model family needs by default.
+struct DefaultArg: Equatable {
+    let flag: String
+    var value: String?
+    /// User arguments that already decide this; then the default is left out.
+    var conflicts: [String]
+    var tokens: [String] { [flag] + (value.map { [$0] } ?? []) }
+}
+
+struct ModelDefaults: Equatable {
+    var args: [DefaultArg] = []
+    /// The chat template thinks before answering unless told not to.
+    var reasoning = false
+    /// Mixture of experts: the expert weights can stay in RAM (--cpu-moe).
+    var moe = false
+}
+
+/// Defaults by model family, found from the GGUF file name or the API name
+/// (Ollama blobs have no readable file name). Measured in issue #13:
+/// - Qwen3 / Qwen3.5 think by default: one Hex cleanup took 14.9 s instead of
+///   0.5–0.9 s with `--reasoning off`, past Hex's 4 s budget.
+/// - GPT-OSS can't turn thinking off; `--reasoning-effort low` keeps it short.
+/// - A large MoE model with `--cpu-moe` runs as fast as a layer split with
+///   3 GB less video memory (GPT-OSS-20B: 11.5 tok/s, 2.7 GB VRAM).
+func modelDefaults(model: String, alias: String, onGPU: Bool) -> ModelDefaults {
+    let name = ((model as NSString).lastPathComponent + " " + alias).lowercased()
+    var d = ModelDefaults()
+    let reasoningFlags = ["--reasoning", "-rea", "--reasoning-effort", "--reasoning-budget"]
+    if name.contains("gpt-oss") {
+        d.reasoning = true
+        d.moe = true
+        d.args.append(DefaultArg(flag: "--reasoning-effort", value: "low", conflicts: reasoningFlags))
+    } else if name.contains("qwen3") {
+        d.reasoning = true
+        d.args.append(DefaultArg(flag: "--reasoning", value: "off", conflicts: reasoningFlags))
+    }
+    // Qwen3-30B-A3B, Qwen3.5-35B-A3B …: "A<active>B" marks a mixture of experts.
+    if name.range(of: #"[-_]a\d+(\.\d+)?b"#, options: .regularExpression) != nil { d.moe = true }
+    if d.moe && onGPU {
+        d.args.append(DefaultArg(flag: "--cpu-moe", conflicts: ["--cpu-moe", "-cmoe", "--n-cpu-moe", "-ncmoe",
+                                                                  "-ot", "--override-tensor"]))
+    }
+    return d
+}
+
+private let helpLock = NSLock()
+private var helpCache: [String: String] = [:]
+
+/// Whether this llama-server's --help lists the flag; older builds lack some.
+/// A binary that isn't there yet counts as supporting everything.
+func serverSupports(_ binary: String, _ flag: String) -> Bool {
+    guard FileManager.default.isExecutableFile(atPath: binary) else { return true }
+    helpLock.lock()
+    let cached = helpCache[binary]
+    helpLock.unlock()
+    let help: String
+    if let cached { help = cached } else {
+        help = shell(binary, ["--help"]).output
+        helpLock.lock()
+        helpCache[binary] = help
+        helpLock.unlock()
+    }
+    if help.isEmpty { return true }
+    return help.range(of: #"(^|[\s,])\#(NSRegularExpression.escapedPattern(for: flag))([\s,]|$)"#,
+                      options: .regularExpression) != nil
+}
+
+/// The CPU speed limit macOS sets when the Mac overheats (`pmset -g therm`), in percent.
+func cpuSpeedLimit() -> Int {
+    let out = shell("/usr/bin/pmset", ["-g", "therm"]).output
+    guard let r = out.range(of: #"CPU_Speed_Limit\s*=\s*(\d+)"#, options: .regularExpression),
+          let n = Int(out[r].split(separator: "=").last?.trimmingCharacters(in: .whitespaces) ?? "")
+    else { return 100 }
+    return n
+}
+
+// MARK: - Profiles (issue #14)
+
+/// Folders searched for GGUF files besides the Ollama store.
+let ggufDirs = [home + "/models"]
+
+/// GGUF files in `ggufDirs` (and one level of subfolders), without vision projectors.
+func ggufFiles() -> [LocalModel] {
+    let fm = FileManager.default
+    var found: [LocalModel] = []
+    for dir in ggufDirs {
+        var paths: [String] = []
+        for item in (try? fm.contentsOfDirectory(atPath: dir)) ?? [] {
+            let p = dir + "/" + item
+            var isDir: ObjCBool = false
+            if fm.fileExists(atPath: p, isDirectory: &isDir), isDir.boolValue {
+                paths += ((try? fm.contentsOfDirectory(atPath: p)) ?? []).map { p + "/" + $0 }
+            } else { paths.append(p) }
+        }
+        for p in paths where p.lowercased().hasSuffix(".gguf") && !p.lowercased().contains("mmproj") {
+            let size = (try? fm.attributesOfItem(atPath: p)[.size] as? NSNumber)?.int64Value ?? 0
+            found.append(LocalModel(name: ((p as NSString).lastPathComponent as NSString).deletingPathExtension, path: p, bytes: size))
+        }
+    }
+    return found.sorted { $0.name.lowercased() < $1.name.lowercased() }
+}
+
+/// A tested llama.cpp Vulkan setup for one model (issue #13).
+struct Profile: Identifiable {
+    let id: String
+    let title: String
+    let note: String
+    /// Lowercased parts the GGUF file name must contain.
+    let fileMatch: [String]
+    let alias: String
+    let context: Int
+
+    func file(in files: [LocalModel]) -> LocalModel? {
+        files.first { f in fileMatch.allSatisfy { (f.path as NSString).lastPathComponent.lowercased().contains($0) } }
+    }
+
+    static var all: [Profile] {
+        [Profile(id: "daily", title: tr("Daily: Qwen3.5-4B", "На каждый день: Qwen3.5-4B"),
+                 note: tr("34 tok/s, about 3.9 GB of video memory, answers Hex in under a second. Thinking is off (--reasoning off).",
+                          "34 ток/с, около 3,9 ГБ видеопамяти, отвечает Hex меньше чем за секунду. Размышления выключены (--reasoning off)."),
+                 fileMatch: ["qwen3.5-4b", "q4_k_m"], alias: "qwen3.5-4b", context: 4096),
+         Profile(id: "large-moe", title: tr("Large MoE, on demand: GPT-OSS-20B", "Большая MoE, по требованию: GPT-OSS-20B"),
+                 note: tr("11 tok/s, about 2.7 GB of video memory (experts stay in RAM, --cpu-moe). Best at strict JSON, but reads prompts at only 15–20 tok/s and loads the CPU: for short, harder tasks.",
+                          "11 ток/с, около 2,7 ГБ видеопамяти (эксперты остаются в RAM, --cpu-moe). Лучше всех со строгим JSON, но читает промпт всего на 15–20 ток/с и нагружает CPU: для коротких сложных задач."),
+                 fileMatch: ["gpt-oss-20b"], alias: "gpt-oss-20b", context: 4096)]
     }
 }
 
@@ -607,6 +805,10 @@ final class Controller: ObservableObject {
     @Published var agent = AgentState()
     @Published var healthy = false
     @Published var models: [LocalModel] = []
+    /// GGUF files from ~/models, for llama.cpp.
+    @Published var ggufs: [LocalModel] = []
+    /// macOS's CPU speed limit in percent; below 100 the Mac is throttling from heat.
+    @Published var cpuLimit = 100
     /// Ollama models that only make embeddings (bge, nomic-embed…): no chat, no generate.
     @Published var embeddingOnly: Set<String> = []
     private var probedModels: Set<String> = []
@@ -650,6 +852,7 @@ final class Controller: ObservableObject {
         autostart = FileManager.default.fileExists(atPath: loginPlist)
         settings = loadSettings()
         models = ollamaModels()
+        ggufs = ggufFiles()
         saved = settings
         writeActive(saved)
         for b in [Backend.llamaVulkan, .llamaCPU] { loadDevices(b) }
@@ -662,6 +865,7 @@ final class Controller: ObservableObject {
         let icd = l.icd
         Task.detached {
             let found = FileManager.default.isExecutableFile(atPath: binary) ? listDevices(binary: binary, icd: icd) : []
+            _ = serverSupports(binary, "--reasoning")   // reads --help once, off the main thread
             await MainActor.run { self.devices[b.rawValue] = found }
         }
     }
@@ -699,6 +903,7 @@ final class Controller: ObservableObject {
             let model = shell("/bin/launchctl", ["getenv", "HEX_LOCAL_AI_MODEL"]).output
                 .trimmingCharacters(in: .whitespacesAndNewlines)
             let conflict = ollamaAppRunning()
+            let limit = cpuSpeedLimit()
             let healthy = ok
             let summary = loaded
             let inModels = modelVRAM
@@ -711,6 +916,7 @@ final class Controller: ObservableObject {
                 self.modelVRAM = inModels
                 self.vram = gpu
                 self.appConflict = conflict
+                self.cpuLimit = limit
                 self.hexEndpoint = endpoint
                 self.hexModel = model
             }
@@ -913,6 +1119,10 @@ final class Controller: ObservableObject {
                     result = tr("Got a reply; the server doesn't report speed", "Ответ получен, сервер не сообщает скорость")
                 }
             }
+            let limit = cpuSpeedLimit()
+            if limit < 100 {
+                result += tr(" · CPU throttled to \(limit)%: slower than usual", " · CPU ограничен до \(limit)%: медленнее обычного")
+            }
             let text = result
             await MainActor.run { self.benchmark = text }
         }
@@ -955,6 +1165,24 @@ final class Controller: ObservableObject {
         }
     }
 
+    /// Switch the window to llama.cpp Vulkan with a tested setup; Apply starts it.
+    func applyProfile(_ p: Profile) {
+        guard let file = p.file(in: ggufs) else { return }
+        settings.backend = .llamaVulkan
+        update(llama: .llamaVulkan) { l in
+            l.model = file.path
+            l.alias = p.alias
+            if (devices[Backend.llamaVulkan.rawValue] ?? []).contains(where: { $0.id == "Vulkan0" }) || l.device == "none" {
+                l.device = "Vulkan0"
+            }
+            l.allLayersOnGPU = true
+            l.context = p.context
+            l.flashAttention = "off"
+            l.extraArgs = ""
+            l.useModelDefaults = true
+        }
+    }
+
     func update(llama b: Backend, _ change: (inout LlamaSettings) -> Void) {
         if b == .llamaCPU { change(&settings.llamaCPU) } else { change(&settings.llamaVulkan) }
     }
@@ -991,6 +1219,9 @@ struct MenuContent: View {
     var body: some View {
         Text("\(controller.running.title) · \(controller.statusText)")
         Text(tr("Model: \(controller.saved.model(controller.running))", "Модель: \(controller.saved.model(controller.running))"))
+        if controller.cpuLimit < 100 {
+            Text(tr("CPU throttled to \(controller.cpuLimit)% (heat)", "CPU ограничен до \(controller.cpuLimit)% (перегрев)"))
+        }
         Divider()
         if controller.agent.loaded {
             Button(tr("Restart", "Перезапустить")) { controller.restart() }
@@ -1106,6 +1337,16 @@ struct SettingsView: View {
             if let v = controller.vram {
                 vramRow(v)
             }
+            if controller.cpuLimit < 100 {
+                Label(tr("""
+                    macOS has throttled the CPU to \(controller.cpuLimit)% of its speed because the Mac is hot. \
+                    Replies are slower until it cools down; short pauses between requests help.
+                    """, """
+                    macOS ограничил CPU до \(controller.cpuLimit)% скорости: Mac перегрелся. \
+                    Ответы медленнее, пока он не остынет; помогают паузы между запросами.
+                    """), systemImage: "thermometer.high")
+                    .font(.caption).foregroundStyle(.orange)
+            }
             HStack {
                 Button(tr("Measure Speed", "Замерить скорость")) { controller.runBenchmark() }
                     .disabled(!controller.healthy)
@@ -1208,6 +1449,7 @@ struct SettingsView: View {
     @ViewBuilder
     private func llamaSection(_ b: Backend) -> some View {
         let l = controller.settings.llama(b)
+        if b == .llamaVulkan { profilesSection }
         Section(tr("Parameters: \(b.title)", "Параметры: \(b.title)")) {
             Picker(tr("Model", "Модель"), selection: Binding(
                 get: { l.model },
@@ -1215,14 +1457,18 @@ struct SettingsView: View {
                     controller.update(llama: b) { s in
                         s.model = path
                         if let m = controller.models.first(where: { $0.path == path }) { s.alias = aliasFor(m.name) }
+                        if let g = controller.ggufs.first(where: { $0.path == path }) { s.alias = g.name.lowercased() }
                     }
                 }
             )) {
-                if !controller.models.contains(where: { $0.path == l.model }) {
+                if !(controller.models + controller.ggufs).contains(where: { $0.path == l.model }) {
                     Text((l.model as NSString).lastPathComponent).tag(l.model)
                 }
                 ForEach(controller.models) { m in
                     Text("\(m.name)  ·  \(ByteCountFormatter.string(fromByteCount: m.bytes, countStyle: .file))").tag(m.path)
+                }
+                ForEach(controller.ggufs) { m in
+                    Text("\(m.name).gguf  ·  \(ByteCountFormatter.string(fromByteCount: m.bytes, countStyle: .file))").tag(m.path)
                 }
             }
             HStack {
@@ -1249,10 +1495,79 @@ struct SettingsView: View {
                 Text("on").tag("on")
                 Text("auto").tag("auto")
             }
+            if l.slowAttentionOnVulkan {
+                Text(tr("""
+                    Flash attention and a quantized KV cache (-ctk/-ctv) don't run on the GPU through MoltenVK: \
+                    llama.cpp falls back, generation gets about 20% slower and long prompts up to 7x slower. \
+                    Keep -fa off and the default KV cache; for less video memory, lower the context.
+                    """, """
+                    Flash attention и сжатый KV-кэш (-ctk/-ctv) не работают на GPU через MoltenVK: \
+                    llama.cpp обходит их, генерация медленнее примерно на 20%, длинные промпты до 7 раз. \
+                    Оставьте -fa off и обычный KV-кэш; чтобы сэкономить видеопамять, уменьшите контекст.
+                    """)).font(.caption).foregroundStyle(.orange)
+            }
             TextField(tr("Port", "Порт"), value: controller.llamaBinding(b, \.port), format: .number.grouping(.never))
             TextField("llama-server", text: controller.llamaBinding(b, \.binary))
             TextField("VK_ICD_FILENAMES", text: controller.llamaBinding(b, \.icd))
             TextField(tr("Extra arguments", "Доп. аргументы"), text: controller.llamaBinding(b, \.extraArgs))
+            modelDefaultsRows(l, b)
+        }
+    }
+
+    @ViewBuilder
+    private func modelDefaultsRows(_ l: LlamaSettings, _ b: Backend) -> some View {
+        let applied = l.appliedDefaults.flatMap(\.tokens).joined(separator: " ")
+        if !l.defaults.args.isEmpty {
+            Toggle(isOn: controller.llamaBinding(b, \.useModelDefaults)) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(tr("Model defaults", "Аргументы модели по умолчанию"))
+                    Text(applied.isEmpty ? tr("nothing to add: set in the extra arguments", "добавлять нечего: заданы в доп. аргументах") : applied)
+                        .font(.system(.caption, design: .monospaced)).foregroundStyle(.secondary)
+                }
+            }
+            if l.defaults.moe && l.onGPU {
+                Text(tr("Mixture-of-experts model: --cpu-moe keeps the expert weights in RAM and the rest on the GPU, as fast as splitting by layers with far less video memory.",
+                        "Модель-смесь экспертов: --cpu-moe держит веса экспертов в RAM, остальное на GPU. Так же быстро, как деление по слоям, но видеопамяти нужно намного меньше."))
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+        }
+        if !l.unsupportedDefaults.isEmpty {
+            Text(tr("This llama-server build doesn't know \(l.unsupportedDefaults.map(\.flag).joined(separator: ", ")); update llama.cpp.",
+                    "Эта сборка llama-server не знает \(l.unsupportedDefaults.map(\.flag).joined(separator: ", ")); обновите llama.cpp."))
+                .font(.caption).foregroundStyle(.orange)
+        }
+        if l.thinksByDefault {
+            Text(tr("""
+                This model thinks before every answer: a short Hex request takes 15 s instead of under 1 s. \
+                Turn on the model defaults or add --reasoning off.
+                """, """
+                Эта модель размышляет перед каждым ответом: короткий запрос Hex занимает 15 с вместо меньше секунды. \
+                Включите аргументы модели по умолчанию или добавьте --reasoning off.
+                """)).font(.caption).foregroundStyle(.orange)
+        }
+    }
+
+    private var profilesSection: some View {
+        Section(tr("Tested profiles", "Проверенные профили")) {
+            ForEach(Profile.all) { p in
+                let file = p.file(in: controller.ggufs)
+                HStack(alignment: .top) {
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(p.title)
+                        Text(p.note).font(.caption).foregroundStyle(.secondary)
+                        if file == nil {
+                            Text(tr("Model file not found in ~/models", "Файл модели не найден в ~/models"))
+                                .font(.caption).foregroundStyle(.orange)
+                        }
+                    }
+                    Spacer()
+                    Button(tr("Use", "Выбрать")) { controller.applyProfile(p) }
+                        .disabled(file == nil)
+                }
+            }
+            Text(tr("Fills in the parameters below; Apply starts the server with them.",
+                    "Заполняет параметры ниже; «Применить» запускает сервер с ними."))
+                .font(.caption).foregroundStyle(.secondary)
         }
     }
 
